@@ -1,9 +1,9 @@
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from music_id.config import DEBUG, MATCH
-from music_id.fingerprint import Fingerprint
+from music_id.fingerprint import Fingerprint, neighbor_hashes
 from music_id.index_db import FingerprintIndex
 from music_id.utils import format_seconds, seconds_from_frames
 
@@ -46,12 +46,16 @@ def _confidence_label(
     matched_hashes: int,
     coverage_ratio: float,
     offset_concentration: float,
+    best_offset_votes: int = 0,
 ) -> tuple[str, bool]:
-    confident = (
+    base_ok = (
         score >= MATCH.min_confident_score
         and matched_hashes >= MATCH.min_confident_matched_hashes
-        and coverage_ratio >= MATCH.min_confident_coverage_ratio
         and offset_concentration >= MATCH.min_confident_offset_ratio
+    )
+    strong_aligned_evidence = best_offset_votes >= max(MATCH.min_confident_matched_hashes * 2, 40)
+    confident = base_ok and (
+        coverage_ratio >= MATCH.min_confident_coverage_ratio or strong_aligned_evidence
     )
 
     if confident and score >= MATCH.min_confident_score * 1.8:
@@ -77,154 +81,305 @@ def _compute_candidate_score(
     )
 
 
-def match_query(
+def _resolve_probe_aliases(
     query_fingerprints: Sequence[Fingerprint],
+    query_hashes: set[int],
+    neighbor_freq_bins: int,
+) -> Dict[int, int]:
+    if neighbor_freq_bins <= 0:
+        return {}
+
+    representatives: Dict[int, Fingerprint] = {}
+    for fingerprint in query_fingerprints:
+        representatives.setdefault(fingerprint.hash_value, fingerprint)
+
+    probe_candidates: Dict[int, set[int]] = defaultdict(set)
+    for canonical_hash, fingerprint in representatives.items():
+        for probe in neighbor_hashes(
+            fingerprint.freq1_bin,
+            fingerprint.freq2_bin,
+            fingerprint.delta_t_bin,
+            neighbor_freq_bins,
+        ):
+            if probe not in query_hashes:
+                probe_candidates[probe].add(canonical_hash)
+
+    probe_to_canonical: Dict[int, int] = {}
+    for probe, candidates in probe_candidates.items():
+        if len(candidates) == 1:
+            probe_to_canonical[probe] = next(iter(candidates))
+
+    return probe_to_canonical
+
+
+# Every canonical query hash is looked up; the index batches those lookups
+# internally. Exact scoring runs over every song with a hit.
+Hit = Tuple[int, int, int]
+
+# Offset votes are collected in fixed-size bins. Scoring then lets each populated
+# bin represent a finite neighborhood, so a true offset that falls either side of
+# a bin boundary is still counted together. Neighboring bins contribute their
+# hash sets once, so a hash votes at most once even when fuzzy probes or repeated
+# anchors land in several bins, and distant vote groups never merge.
+_OFFSET_NEIGHBORHOOD_BINS = 1
+
+
+def _best_offset_bin(offset_hashes: Dict[int, set[int]]) -> Tuple[int, int]:
+    best_bin = 0
+    best_votes = -1
+    best_local = -1
+    for offset_bin in sorted(offset_hashes):
+        nearby_hashes: set[int] = set()
+        for neighbor in range(offset_bin - _OFFSET_NEIGHBORHOOD_BINS, offset_bin + _OFFSET_NEIGHBORHOOD_BINS + 1):
+            nearby_hashes.update(offset_hashes.get(neighbor, ()))
+        candidate = (len(nearby_hashes), len(offset_hashes[offset_bin]))
+        if candidate > (best_votes, best_local):
+            best_bin = offset_bin
+            best_votes = candidate[0]
+            best_local = candidate[1]
+    return best_bin, best_votes
+
+
+def _empty_match_result(
+    query_fingerprint_count: int,
+    query_peak_count: int,
+    query_unique_hash_count: int,
+) -> MatchResult:
+    return MatchResult(
+        best=None,
+        top_candidates=[],
+        query_fingerprint_count=query_fingerprint_count,
+        debug=MatchDebugInfo(
+            query_peak_count=query_peak_count,
+            query_fingerprint_count=query_fingerprint_count,
+            query_unique_hash_count=query_unique_hash_count,
+            candidate_count=0,
+            candidate_summaries=[],
+        ),
+    )
+
+
+def _score_hit_batches(
+    query_fingerprints: Sequence[Fingerprint],
+    query_map: Dict[int, set[int]],
+    probe_to_canonical: Dict[int, int],
+    hit_batches: Iterable[Sequence[Hit]],
     index: FingerprintIndex,
     sample_rate: int,
     hop_length: int,
-    query_peak_count: int = 0,
+    query_peak_count: int,
+    stop_event=None,
 ) -> MatchResult:
-    if not query_fingerprints:
-        return MatchResult(
-            best=None,
-            top_candidates=[],
-            query_fingerprint_count=0,
-            debug=MatchDebugInfo(
-                query_peak_count=query_peak_count,
-                query_fingerprint_count=0,
-                query_unique_hash_count=0,
-                candidate_count=0,
-                candidate_summaries=[],
-            ),
-        )
-
-    query_map: Dict[int, List[int]] = defaultdict(list)
-    for fp in query_fingerprints:
-        query_map[fp.hash_value].append(fp.anchor_time)
-
-    song_offset_votes: Dict[int, Counter] = defaultdict(Counter)
-    song_matched_hashes: Counter = Counter()
+    song_offset_hashes: Dict[int, Dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
     song_unique_hashes: Dict[int, set[int]] = defaultdict(set)
+    for batch in hit_batches:
+        if stop_event is not None and stop_event.is_set():
+            return _empty_match_result(len(query_fingerprints), query_peak_count, len(query_map))
+        seen_hits: set[Hit] = set()
+        for hit_index, (hash_value, song_id, db_anchor_time) in enumerate(batch):
+            if stop_event is not None and hit_index % 2048 == 0 and stop_event.is_set():
+                return _empty_match_result(len(query_fingerprints), query_peak_count, len(query_map))
+            hit = (hash_value, song_id, db_anchor_time)
+            if hit in seen_hits:
+                continue
+            seen_hits.add(hit)
+            if hash_value in query_map:
+                canonical_hash = hash_value
+            else:
+                canonical_hash = probe_to_canonical.get(hash_value)
+                if canonical_hash is None:
+                    continue
+            song_unique_hashes[song_id].add(canonical_hash)
+            for query_anchor_time in query_map[canonical_hash]:
+                offset_bin = (db_anchor_time - query_anchor_time) // MATCH.offset_bin_size_frames
+                song_offset_hashes[song_id][offset_bin].add(canonical_hash)
 
-    all_hits = index.query_hashes(query_map.keys())
-    for hash_value, song_id, db_anchor_time in all_hits:
-        query_times = query_map.get(hash_value)
-        if not query_times:
-            continue
-
-        song_unique_hashes[song_id].add(hash_value)
-        for query_anchor_time in query_times:
-            offset = db_anchor_time - query_anchor_time
-            binned_offset = offset // MATCH.offset_bin_size_frames
-            song_offset_votes[song_id][binned_offset] += 1
-            song_matched_hashes[song_id] += 1
-
-    if not song_offset_votes:
-        return MatchResult(
-            best=None,
-            top_candidates=[],
-            query_fingerprint_count=len(query_fingerprints),
-            debug=MatchDebugInfo(
-                query_peak_count=query_peak_count,
-                query_fingerprint_count=len(query_fingerprints),
-                query_unique_hash_count=len(query_map),
-                candidate_count=0,
-                candidate_summaries=[],
-            ),
-        )
+    if stop_event is not None and stop_event.is_set():
+        return _empty_match_result(len(query_fingerprints), query_peak_count, len(query_map))
+    if not song_offset_hashes:
+        return _empty_match_result(len(query_fingerprints), query_peak_count, len(query_map))
 
     song_info_map = index.get_song_info_map()
     candidates: List[MatchCandidate] = []
-
-    for song_id, offset_counter in song_offset_votes.items():
-        if not offset_counter:
+    for song_id, offset_hashes in song_offset_hashes.items():
+        if not offset_hashes:
             continue
-
-        best_offset_bin, best_votes = offset_counter.most_common(1)[0]
-        best_offset_frames = best_offset_bin * MATCH.offset_bin_size_frames
-        best_offset_seconds = seconds_from_frames(best_offset_frames, sample_rate, hop_length)
-
-        matched_hashes = int(song_matched_hashes[song_id])
-        unique_matched_hashes = len(song_unique_hashes[song_id])
-        coverage_ratio = (
-            0.0 if len(query_map) == 0 else unique_matched_hashes / float(len(query_map))
-        )
-        offset_concentration = (
-            0.0 if matched_hashes == 0 else int(best_votes) / float(matched_hashes)
-        )
+        best_offset_bin, best_votes = _best_offset_bin(offset_hashes)
+        matched_hashes = len(song_unique_hashes[song_id])
+        coverage_ratio = matched_hashes / float(len(query_map))
+        offset_concentration = best_votes / float(matched_hashes)
         score = _compute_candidate_score(
-            best_offset_votes=int(best_votes),
+            best_offset_votes=best_votes,
             matched_hashes=matched_hashes,
             coverage_ratio=coverage_ratio,
             offset_concentration=offset_concentration,
         )
-        path = song_info_map.get(song_id, {}).get("path", f"<song:{song_id}>")
         confidence, confident = _confidence_label(
             score=score,
             matched_hashes=matched_hashes,
             coverage_ratio=coverage_ratio,
             offset_concentration=offset_concentration,
+            best_offset_votes=best_votes,
         )
-
+        best_offset_frames = best_offset_bin * MATCH.offset_bin_size_frames
+        path = song_info_map.get(song_id, {}).get("path", f"<song:{song_id}>")
         candidates.append(
             MatchCandidate(
                 song_id=song_id,
                 path=path,
                 score=score,
                 matched_hashes=matched_hashes,
-                unique_matched_hashes=unique_matched_hashes,
+                unique_matched_hashes=matched_hashes,
                 coverage_ratio=coverage_ratio,
                 offset_concentration=offset_concentration,
                 best_offset_frames=best_offset_frames,
-                best_offset_seconds=best_offset_seconds,
-                best_offset_votes=int(best_votes),
+                best_offset_seconds=seconds_from_frames(
+                    best_offset_frames,
+                    sample_rate,
+                    hop_length,
+                ),
+                best_offset_votes=best_votes,
                 confidence=confidence,
                 confident=confident,
             )
         )
 
     candidates.sort(
-        key=lambda c: (
-            -c.score,
-            -c.best_offset_votes,
-            -c.unique_matched_hashes,
-            c.path,
+        key=lambda candidate: (
+            not candidate.confident,
+            -candidate.score,
+            -candidate.best_offset_votes,
+            -candidate.unique_matched_hashes,
+            candidate.path,
         )
     )
-    top_candidates = candidates[: MATCH.top_k]
-    best = top_candidates[0] if top_candidates else None
+    if (
+        len(candidates) >= 2
+        and candidates[0].confident
+        and candidates[1].confident
+        and candidates[0].confidence == "high"
+        and candidates[0].best_offset_votes >= 10
+        and candidates[1].best_offset_votes >= candidates[0].best_offset_votes * 0.85
+    ):
+        candidates[0].confidence = "medium"
 
+    top_candidates = candidates[: max(0, MATCH.top_k)]
+    best = top_candidates[0] if top_candidates and top_candidates[0].confident else None
     debug_candidate_count = min(DEBUG.top_candidate_details, len(candidates))
-    debug = MatchDebugInfo(
-        query_peak_count=query_peak_count,
-        query_fingerprint_count=len(query_fingerprints),
-        query_unique_hash_count=len(query_map),
-        candidate_count=len(candidates),
-        candidate_summaries=[
-            {
-                "path": c.path,
-                "score": round(c.score, 2),
-                "matched_hashes": c.matched_hashes,
-                "unique_matched_hashes": c.unique_matched_hashes,
-                "best_offset_votes": c.best_offset_votes,
-                "coverage_ratio": round(c.coverage_ratio, 4),
-                "offset_concentration": round(c.offset_concentration, 4),
-            }
-            for c in candidates[:debug_candidate_count]
-        ],
-    )
-
     return MatchResult(
         best=best,
         top_candidates=top_candidates,
         query_fingerprint_count=len(query_fingerprints),
-        debug=debug,
+        debug=MatchDebugInfo(
+            query_peak_count=query_peak_count,
+            query_fingerprint_count=len(query_fingerprints),
+            query_unique_hash_count=len(query_map),
+            candidate_count=len(candidates),
+            candidate_summaries=[
+                {
+                    "path": candidate.path,
+                    "score": round(candidate.score, 2),
+                    "matched_hashes": candidate.matched_hashes,
+                    "unique_matched_hashes": candidate.unique_matched_hashes,
+                    "best_offset_votes": candidate.best_offset_votes,
+                    "coverage_ratio": round(candidate.coverage_ratio, 4),
+                    "offset_concentration": round(candidate.offset_concentration, 4),
+                }
+                for candidate in candidates[:debug_candidate_count]
+            ],
+        ),
+    )
+
+
+def _iter_index_hit_batches(
+    index: FingerprintIndex,
+    hashes: Sequence[int],
+    progress_callback,
+    label: str,
+    stop_event=None,
+) -> Iterable[Sequence[Hit]]:
+    on_batch = None
+    if progress_callback is not None:
+        def on_batch(done: int, total: int) -> None:
+            progress_callback(f"{label} [{done}/{total}]")
+
+    if hasattr(index, "iter_query_hashes"):
+        yield from index.iter_query_hashes(
+            hashes,
+            progress=on_batch,
+            stop_event=stop_event,
+        )
+        return
+
+    if stop_event is not None and stop_event.is_set():
+        return
+    if progress_callback is None:
+        yield index.query_hashes(hashes)
+        return
+    try:
+        yield index.query_hashes(hashes, progress=on_batch)
+    except TypeError:
+        progress_callback(f"{label} [1/1]")
+        yield index.query_hashes(hashes)
+
+
+def match_query(
+    query_fingerprints: Sequence[Fingerprint],
+    index: FingerprintIndex,
+    sample_rate: int,
+    hop_length: int,
+    query_peak_count: int = 0,
+    neighbor_freq_bins: int = 0,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    stop_event=None,
+) -> MatchResult:
+    if not query_fingerprints:
+        return _empty_match_result(0, query_peak_count, 0)
+
+    query_map: Dict[int, set[int]] = defaultdict(set)
+    for fingerprint in query_fingerprints:
+        query_map[fingerprint.hash_value].add(fingerprint.anchor_time)
+
+    probe_to_canonical = _resolve_probe_aliases(
+        query_fingerprints,
+        set(query_map),
+        neighbor_freq_bins,
+    )
+    # Each canonical query hash contributes at most one vote to an offset
+    # neighborhood, whether it hits directly or through a fuzzy probe.
+    lookup_hashes = list(query_map)
+    lookup_hashes.extend(probe_to_canonical)
+    hit_batches = _iter_index_hit_batches(
+        index,
+        lookup_hashes,
+        progress_callback,
+        "检索曲库",
+        stop_event=stop_event,
+    )
+
+    return _score_hit_batches(
+        query_fingerprints,
+        query_map,
+        probe_to_canonical,
+        hit_batches,
+        index,
+        sample_rate,
+        hop_length,
+        query_peak_count,
+        stop_event=stop_event,
     )
 
 
 def format_match_output(result: MatchResult) -> str:
     if not result.best:
         lines = ["No confident match found."]
+        if result.top_candidates:
+            lines.append("Unconfirmed candidates:")
+            for idx, candidate in enumerate(result.top_candidates, start=1):
+                lines.append(
+                    f"  {idx}. {candidate.path} score={candidate.score:.2f} "
+                    f"confidence={candidate.confidence}"
+                )
         if DEBUG.enabled:
             lines.extend(
                 [
@@ -251,7 +406,7 @@ def format_match_output(result: MatchResult) -> str:
         f"  offset_concentration: {best.offset_concentration:.3f}",
         f"  confidence: {best.confidence}",
         f"  query_fingerprints: {result.query_fingerprint_count}",
-        f"  confident: {'yes' if best.confident else 'no'}",
+        "  confident: yes",
         "",
         "Top candidates:",
     ]
@@ -286,9 +441,5 @@ def format_match_output(result: MatchResult) -> str:
                 f"best_offset_votes={item['best_offset_votes']} "
                 f"coverage={item['coverage_ratio']} concentration={item['offset_concentration']}"
             )
-
-    if not best.confident:
-        lines.append("")
-        lines.append("No confident match found.")
 
     return "\n".join(lines) + "\n"
