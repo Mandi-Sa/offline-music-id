@@ -4,7 +4,7 @@
 > 本项目代码与文档由 AI 辅助生成并整理，适合作为可运行的参考实现与工程起点，但不应默认视为经过充分人工审计、完整测试或可直接用于生产环境。
 > 在实际使用前，请自行评估其可用性、正确性、性能、安全性以及潜在风险，并根据你的具体场景完成必要的测试、复核与修改。
 
-一个本地离线“听歌识曲”命令行工具，面向如下场景设计：
+一个本地离线“听歌识曲”工具（提供命令行与现代 WebView2 + React 桌面界面），面向如下场景设计：
 
 - 用户用手机录下一段正在播放的音乐
 - 工具在本地扫描已有曲库
@@ -47,7 +47,9 @@
 
 2. **频谱分析**
    - 对音频做 STFT
+   - **频谱白化**：逐频段用局部时间包络做归一化，抵消时不变的信道染色（麦克风/房间频响、稳态底噪），显著提升手机录音鲁棒性（可通过 `SPECTROGRAM.whiten` 开关）
    - 得到 dB 频谱图
+   - 注意：白化在建库与查询两侧同样生效，修改白化参数后需**重建索引**
 
 3. **峰值提取**
    - 在频谱图上寻找局部极大值
@@ -72,14 +74,15 @@
 
 6. **查询匹配**
    - 对录音生成 fingerprints
-   - 查倒排索引命中
-   - 统计 `(song_id, db_time - query_time)` 的 offset 投票
+   - **模糊邻域探测**（仅查询侧）：除精确哈希外，额外查询把频率分量偏移 ±N 量化 bin 得到的邻域哈希，容忍噪声导致的峰值跨 bin 抖动；命中归并回原始哈希，不稀释 `coverage_ratio`（由 `FINGERPRINT.query_neighbor_freq_bins` 控制，默认 1；查询侧改动无需重建索引）
+   - 查倒排索引命中（流式分批查询，支持任务取消）
+   - 统计 `(song_id, db_time - query_time)` 的 offset 投票（并在相邻 bin 边界上聚合去重后的唯一哈希）
    - 计算：
      - `best_offset_votes`
-     - `matched_hashes`
+     - `matched_hashes` / `unique_matched_hashes`（均按唯一规范哈希计数）
      - `coverage_ratio`
      - `offset_concentration`
-   - 用加权综合分数排序候选
+   - 用加权综合分数排序候选，并对 Top1 / Top2 过于接近的情况将 `high` 置信度降级为 `medium`
 
 ---
 
@@ -88,17 +91,25 @@
 ```text
 .
 ├── main.py
+├── gui.py
+├── pyproject.toml
 ├── requirements.txt
 ├── README.md
+├── frontend/
 └── music_id/
     ├── __init__.py
     ├── config.py
     ├── utils.py
     ├── audio.py
+    ├── capture.py
+    ├── desktop.py
     ├── fingerprint.py
     ├── index_db.py
+    ├── live_query.py
     ├── matcher.py
     ├── service.py
+    ├── task_lifecycle.py
+    ├── server/
     └── cli.py
 ```
 
@@ -107,7 +118,19 @@
 ## 3. 每个模块职责
 
 ### `main.py`
-程序入口，执行 CLI。
+CLI 程序入口，启用 `freeze_support()` 并执行 `run_cli()`。
+
+### `gui.py` / `music_id/desktop.py` / `music_id/server/` / `frontend/`
+基于 **React + Tailwind + Framer Motion + Radix UI + FastAPI + Edge WebView2 (`pywebview`)** 的现代化离线桌面端，提供首页、曲库管理、识曲查询（支持文件拖拽与电脑内录/麦克风实时识曲）、系统配置、调试控制台与底部集成音频播放器。
+
+### `music_id/capture.py`
+实时音频采集抽象层与 Windows `PyAudioWPatch` 后端，支持 WASAPI Loopback（系统播放内录）与麦克风输入枚举、回调模式非阻塞采集、多线程安全缓冲与 RMS 电平追踪。
+
+### `music_id/live_query.py`
+实时识曲状态机与编排核心：会话内复用单个只读索引连接，支持等待发声门限、渐进快照匹配、两级早停（强高置信秒停 / 边缘高置信二次确认）、超时滑窗与宽容邻域二次抢救，以及续录跨段交叉校验。
+
+### `music_id/task_lifecycle.py`
+长耗时任务协调器，确保同一时刻只有一个活跃的建库、检查或查询任务，并持有独立取消事件。
 
 ### `music_id/config.py`
 集中管理所有默认参数，避免魔法数字，包括：
@@ -187,6 +210,7 @@
 
 - `build`
 - `query`
+- `listen`
 - 默认直接查询模式
 
 ---
@@ -282,11 +306,9 @@ class FingerprintExtractionStats:
 - `delta_t_bin`
 
 ### 增强字段
-为了提升手机录音噪声场景下的离散度，当前默认还会把：
+当前保留了 `include_freq_delta` 配置项（默认 `True`），会在编码中附加：
 
-- `freq_delta = freq2_bin - freq1_bin`
-
-编码进 hash。
+- `freq_delta = max(0, freq2_bin - freq1_bin)`
 
 ### 逻辑示意
 
@@ -294,15 +316,11 @@ class FingerprintExtractionStats:
 hash = combine(freq1_bin, freq2_bin, freq_delta, delta_t_bin)
 ```
 
-再对大整数上界取模，保证在 SQLite 中稳定存储。
+再对大整数上界（默认 `2**63 - 1`）取模，保证在 SQLite 中稳定存储。
 
-### 为什么这样设计
-优点：
-
-- 仍保持经典频谱峰配对思路
-- 比只用 `(freq1, freq2, delta_t)` 更容易拉开相似指纹
-- 在手机录音、混响、轻微失真场景下更稳一些
-- 仍然可解释，便于后续继续优化
+### 说明
+- `freq1_bin`、`freq2_bin` 和 `delta_t_bin` 本身已无损编码，因此 `include_freq_delta` 是这三者的双射函数，**不会额外增加哈希熵或降低碰撞率**。
+- 该字段目前为兼容既有索引与配置结构而保留；若切换该开关，需重建索引。
 
 ---
 
@@ -337,11 +355,14 @@ songs/
 ```
 
 ### 建库提醒
-当你修改以下内容后，建议重新建库：
+当你修改以下内容后，需要重新建库（`build_library` 检测到签名变更也会自动触发全量重建）：
 
-- 峰值检测规则
-- fingerprint hash 规则
-- 匹配评分策略
+- 音频预处理与采样率参数（`AUDIO`）
+- 频谱与白化参数（`SPECTROGRAM`）
+- 峰值检测规则（`PEAKS`）
+- fingerprint target zone 或 hash 规则（`FINGERPRINT`，查询侧 `query_neighbor_freq_bins` 除外）
+
+匹配评分与置信度参数（`MATCH`）仅在查询侧生效，修改后**无需重建索引**。
 
 推荐命令：
 
@@ -372,19 +393,19 @@ offset = db_anchor_time - query_anchor_time
 - `score`
   - 综合加权分数
 - `matched_hashes`
-  - 总命中数
+  - 命中候选歌曲的去重规范哈希数（当前实现与 `unique_matched_hashes` 相同）
 - `unique_matched_hashes`
-  - 去重后的命中 hash 数
+  - 去重后的命中规范 hash 数
 - `best_offset_votes`
-  - 最优偏移聚类下的票数
+  - 最优偏移邻域（当前 bin 及前后相邻 bin）聚类下的唯一哈希票数
 - `best_offset`
   - 最优偏移对应的时间
 - `coverage_ratio`
   - 查询唯一 hash 中，有多少比例在该候选中出现
 - `offset_concentration`
-  - 命中中有多少比例集中在最佳 offset 上
+  - 命中唯一 hash 中有多少比例集中在最佳 offset 邻域上
 - `confidence`
-  - `high / medium / low / none`
+  - `high / medium / low / none`（若 Top1 与 Top2 票数过于接近，`high` 会自动降级为 `medium`）
 - `confident`
   - 是否达到可信阈值
 
@@ -415,8 +436,8 @@ offset = db_anchor_time - query_anchor_time
 
 - `score >= min_confident_score`
 - `matched_hashes >= min_confident_matched_hashes`
-- `coverage_ratio >= min_confident_coverage_ratio`
 - `offset_concentration >= min_confident_offset_ratio`
+- 且满足 `coverage_ratio >= min_confident_coverage_ratio`，或在长录音噪声查询下具备充足的时间对齐票数（`best_offset_votes >= max(min_confident_matched_hashes * 2, 40)`）
 
 ---
 
@@ -426,7 +447,7 @@ offset = db_anchor_time - query_anchor_time
 
 ### 音频参数
 - `sample_rate = 11025`
-- `mono = True`
+- 加载时始终混为单声道
 - `normalize = True`
 - `pre_emphasis = 0.97`
 - `highpass_cutoff_hz = 80.0`
@@ -465,6 +486,18 @@ offset = db_anchor_time - query_anchor_time
 - `min_confident_offset_ratio = 0.18`
 - `offset_bin_size_frames = 2`
 
+### 实时识曲参数（`LIVE`）
+- `min_listen_s = 4.0`（首次快照匹配时长）
+- `probe_interval_s = 2.0`（后续渐进匹配间隔）
+- `max_listen_s = 15.0`（单次录制超时上限）
+- `extend_listen_s = 10.0`（续录新增时长上限）
+- `wait_for_audio_timeout_s = 10.0`（系统内录等待发声超时）
+- `silence_threshold_db = -50.0`（静音判定门限，dBFS）
+- `early_stop_score_multiplier = 2.5`（强高置信秒停得分倍率）
+- `early_stop_min_votes = 25`（强高置信秒停最少偏移票数）
+- `fallback_window_s = 8.0`（超时滑窗复检窗口时长）
+- `fallback_neighbor_freq_bins = 2`（超时宽容邻域复检最小半径）
+
 ### 调试参数
 - `enabled = True`
 - `top_candidate_details = 3`
@@ -485,15 +518,45 @@ offset = db_anchor_time - query_anchor_time
 pip install -r requirements.txt
 ```
 
+或使用 `pyproject.toml` 安装（可按需安装桌面 GUI 依赖）：
+
+```bash
+# 仅核心 CLI 与指纹引擎
+pip install -e .
+
+# 包含 FastAPI 与 Edge WebView2 (pywebview) 桌面界面
+pip install -e ".[gui]"
+```
+
+启动桌面界面：
+
+```bash
+python gui.py
+```
+
+---
+
+## 9.3 配置文件
+
+未设置 `MUSIC_ID_CONFIG` 时，Windows 使用 `%APPDATA%\MusicID\config.json`，其他系统使用 `$XDG_CONFIG_HOME/music-id/config.json`（默认 `~/.config/music-id/config.json`）。曲库索引保存在曲库目录的 `.fingerprint_index` 中。
+
 ---
 
 ## 10. 音频依赖说明
 
 项目优先使用 `soundfile` 读取音频，并在必要时回退到 `librosa`，以提升部分 WAV / FLAC 文件的兼容性。
 
-### 已直接支持较稳定的格式
-- wav
-- flac
+### 曲库默认扫描支持的格式
+- `.mp3`
+- `.wav`
+- `.flac`
+- `.m4a`
+- `.ogg`
+- `.opus`
+- `.aac`
+- `.wma`
+
+桌面端查询还支持常见视频容器（如 `.mp4`、`.mkv`、`.webm`、`.mov`、`.m4v`），需要系统安装 `ffmpeg`。
 
 ### mp3 / m4a 注意事项
 不同系统环境下，`mp3` 和 `m4a` 的读取能力可能受后端依赖影响。
@@ -585,7 +648,23 @@ python main.py query -d "songs/" query.mp3
 python main.py query -d "songs/" query.mp3 --no-auto-build
 ```
 
-统一使用以下方式：
+### listen 子命令（实时内录 / 麦克风识曲）
+> Windows 下需安装 `PyAudioWPatch`（已纳入 `requirements.txt` 与 `pyproject.toml` 的 Windows 条件依赖），无需开启“立体声混音”即可通过 WASAPI Loopback 直接录制当前扬声器/耳机播放的声音。
+
+```bash
+# 查看可用的系统内录与麦克风设备（无需传 -d）
+python main.py listen --list-devices
+
+# 默认录制电脑当前正在播放的声音并自动匹配（高置信早停，15s 超时自动执行滑窗与宽容复检）
+python main.py listen -d "songs/"
+
+# 切换麦克风 / 指定设备 / 自定义超时 / 保存录音
+python main.py listen -d "songs/" --source mic --device USB --timeout 12 --save-wav captured.wav
+```
+
+桌面端也可在「识曲查询」页顶部切换至 **实时识曲**，支持实时音量电平条、音源/设备切换、高置信秒出结果、超时疑似匹配分级展示、从匹配位置起播、`续录 +10s`、试听本次录音与导出 WAV。
+
+### 统一查询方式
 
 ```bash
 python main.py -d "songs/" query.mp3
@@ -632,56 +711,42 @@ python main.py -d "songs/" query.mp3
 Best match:
   file: songs/周杰伦/稻香.mp3
   score: 166.42
-  matched_hashes: 420
+  matched_hashes: 211
   unique_matched_hashes: 211
   best_offset_votes: 183
   best_offset: 12.54s
   coverage_ratio: 0.356
-  offset_concentration: 0.436
+  offset_concentration: 0.867
   confidence: high
   query_fingerprints: 1137
   confident: yes
 
 Top candidates:
-  1. songs/周杰伦/稻香.mp3    score=166.42 matched_hashes=420 best_offset_votes=183 coverage=0.356 concentration=0.436 offset=12.54s confidence=high
-  2. songs/周杰伦/七里香.mp3  score=54.13 matched_hashes=98 best_offset_votes=41 coverage=0.102 concentration=0.418 offset=13.06s confidence=low
-  3. songs/五月天/倔强.mp3    score=23.77 matched_hashes=50 best_offset_votes=18 coverage=0.051 concentration=0.360 offset=10.92s confidence=low
+  1. songs/周杰伦/稻香.mp3    score=166.42 matched_hashes=211 best_offset_votes=183 coverage=0.356 concentration=0.867 offset=12.54s confidence=high
+  2. songs/周杰伦/七里香.mp3  score=54.13 matched_hashes=60 best_offset_votes=41 coverage=0.102 concentration=0.683 offset=13.06s confidence=low
+  3. songs/五月天/倔强.mp3    score=23.77 matched_hashes=30 best_offset_votes=18 coverage=0.051 concentration=0.600 offset=10.92s confidence=low
 
 Debug:
   query_peaks: 173
   query_fingerprints: 1137
   query_unique_hashes: 593
   candidate_count: 3
-  candidate_1: path=songs/周杰伦/稻香.mp3 score=166.42 matched_hashes=420 unique_matched_hashes=211 best_offset_votes=183 coverage=0.356 concentration=0.436
+  candidate_1: path=songs/周杰伦/稻香.mp3 score=166.42 matched_hashes=211 unique_matched_hashes=211 best_offset_votes=183 coverage=0.356 concentration=0.867
 ```
 
 ### 低置信结果
 ```text
-Best match:
-  file: songs/unknown_candidate.mp3
-  score: 8.73
-  matched_hashes: 12
-  unique_matched_hashes: 10
-  best_offset_votes: 7
-  best_offset: 3.48s
-  coverage_ratio: 0.021
-  offset_concentration: 0.583
-  confidence: low
-  query_fingerprints: 430
-  confident: no
-
-Top candidates:
-  1. songs/unknown_candidate.mp3    score=8.73 matched_hashes=12 best_offset_votes=7 coverage=0.021 concentration=0.583 offset=3.48s confidence=low
-  2. songs/another_song.mp3         score=6.11 matched_hashes=9 best_offset_votes=5 coverage=0.017 concentration=0.556 offset=1.62s confidence=low
-  3. songs/third_song.mp3           score=4.39 matched_hashes=5 best_offset_votes=3 coverage=0.010 concentration=0.600 offset=8.12s confidence=low
+No confident match found.
+Unconfirmed candidates:
+  1. songs/unknown_candidate.mp3 score=8.73 confidence=low
+  2. songs/another_song.mp3 score=6.11 confidence=low
+  3. songs/third_song.mp3 score=4.39 confidence=low
 
 Debug:
   query_peaks: 88
   query_fingerprints: 430
   query_unique_hashes: 271
   candidate_count: 7
-
-No confident match found.
 ```
 
 ### 没有任何可用匹配
@@ -745,6 +810,27 @@ python main.py query -d "songs/" query.mp3
 - `--thread N`
   - 当索引不存在并触发自动建库时使用的建库线程数，例如 `--thread 2`
 
+### listen 子命令
+```bash
+python main.py listen -d "songs/"
+```
+
+参数：
+- `--source {loopback,mic}`
+  - 采集来源，默认 `loopback`（系统播放内录）
+- `--device DEVICE`
+  - 设备索引或名称子串
+- `--list-devices`
+  - 列出可用内录与麦克风设备后退出（无需 `-d`）
+- `--timeout SECONDS`
+  - 单次录制超时上限（秒）
+- `--save-wav PATH`
+  - 可选，将本次录制的原始音频保存为 16-bit PCM WAV
+- `--no-auto-build`
+  - 不自动建库
+- `--thread N`
+  - 当索引不存在并触发自动建库时使用的建库线程数
+
 ---
 
 ## 16. 调参建议
@@ -759,8 +845,10 @@ python main.py query -d "songs/" query.mp3
 
 建议：
 
-- 可适当降低 `amp_min_db`
-  - 例如从 `18.0` 降到 `14.0 ~ 16.0`
+> 注意：`amp_min_db` 的实际阈值是局部峰值以下 `-amp_min_db` dB。因此**数值越大越宽松（保留更多峰值），数值越小越严格（过滤更多弱峰）**。
+
+- 可适当提高 `amp_min_db`（放宽下限）
+  - 例如从 `18.0` 调到 `20.0 ~ 24.0`
 - 可适当增大 `max_peaks_per_frame`
   - 例如从 `5` 调到 `6 ~ 8`
 - `target_zone_end_s` 可略增
@@ -783,8 +871,8 @@ python main.py query -d "songs/" query.mp3
 
 建议：
 
-- 提高 `amp_min_db`
-  - 例如 `18.0 -> 20.0 ~ 24.0`
+- 降低 `amp_min_db`（收紧下限）
+  - 例如 `18.0 -> 14.0 ~ 16.0`
 - 提高 `min_frame_peak_percentile`
   - 例如 `75 -> 80 ~ 85`
 - 减小 `max_peaks_per_frame`
@@ -810,14 +898,11 @@ python main.py query -d "songs/" query.mp3
 
 建议：
 
-- 提高 hash 离散度
-  - 保持 `include_freq_delta = True`
+- 保持 `anchor_step = 1`（抽稀 anchor 会在插入/漏检一个峰后导致后续索引奇偶错位，严重损伤对齐）
 - 增大 `freq_quantization_hz`
   - 例如 `30 -> 35 ~ 45`
 - 适度减小 `fan_value`
   - 例如 `10 -> 6 ~ 8`
-- 增大 `anchor_step`
-  - 例如 `1 -> 2`
 - 提高 `min_confident_score`
 - 提高 `min_confident_coverage_ratio`
 
@@ -906,11 +991,9 @@ python main.py query -d "songs/" query.mp3
    - 当前方案仍是传统指纹算法
    - 没有使用更复杂的学习式表示
 
-4. **没有做更复杂的后处理**
-   - 例如 second-best gap
-   - offset 聚类平滑
-   - song-level normalization
-   - 多阶段重排
+4. **评分后处理仍较轻量**
+   - 已实现相邻 offset bin 边界聚合去重投票，以及 Top1/Top2 近乎持平时的 `high -> medium` 降级
+   - 但尚未做 song-level normalization 或多阶段重排
 
 5. **查询速度仍有优化空间**
    - 当前已经改为批量 hash 查询
@@ -981,8 +1064,9 @@ python main.py -d "songs/" my_phone_recording.mp3
 - 增加候选重排策略
 
 ### 20.5 手机录音鲁棒性优化
-- 增加带通滤波
-- 简单去噪
+- ✅ 频谱白化：逐频段局部时间包络归一化，抵消信道染色与稳态底噪（已实现）
+- ✅ 模糊邻域哈希探测：容忍峰值跨量化 bin 抖动（已实现，查询侧）
+- 简单去噪 / 谱减
 - 动态范围压缩
 - 抑制低频环境噪声
 - 更贴近录音场景的前端预处理
@@ -1001,14 +1085,24 @@ python main.py -d "songs/" my_phone_recording.mp3
 
 ---
 
-## 21. 开源协议
+## 21. 工程验证与 CI
+
+在仓库根目录运行完整回归测试：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试覆盖任务取消、索引完整性与新鲜度、匹配计票与短列表、配置校验，以及建库调度。
+
+## 22. 开源协议
 
 本项目采用 **MIT License** 开源协议发布。
 你可以自由使用、修改、分发本项目代码，但需要保留原始许可证声明。详细内容请参见仓库根目录下的 `LICENSE` 文件。
 
 ---
 
-## 22. 备注
+## 23. 备注
 
 如果你保存本项目代码、安装依赖并准备好本地曲库后，即可执行：
 
