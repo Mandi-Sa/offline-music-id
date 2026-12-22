@@ -58,15 +58,11 @@ def load_audio(path: Path, sample_rate: int = AUDIO.sample_rate) -> Tuple[np.nda
         detail = " | ".join(errors) if errors else "unknown backend error"
         raise AudioLoadError(f"Failed to load audio file: {path}. {detail}. {hint}")
 
-    if sr != sample_rate or not AUDIO.mono:
-        if AUDIO.mono and y.ndim > 1:
-            y = np.mean(y, axis=1)
-        if sr != sample_rate:
-            y = librosa.resample(np.asarray(y, dtype=np.float32), orig_sr=sr, target_sr=sample_rate)
-            sr = sample_rate
-    else:
-        if AUDIO.mono and y.ndim > 1:
-            y = np.mean(y, axis=1)
+    if y.ndim > 1:
+        y = np.mean(y, axis=1)
+    if sr != sample_rate:
+        y = librosa.resample(np.asarray(y, dtype=np.float32), orig_sr=sr, target_sr=sample_rate)
+        sr = sample_rate
 
     y = np.asarray(y, dtype=np.float32)
     y = remove_dc(y)
@@ -102,7 +98,7 @@ def _load_with_librosa(path: Path, sample_rate: int) -> Tuple[np.ndarray, int]:
             message="librosa.core.audio.__audioread_load",
             category=FutureWarning,
         )
-        y, sr = librosa.load(path, sr=sample_rate, mono=AUDIO.mono)
+        y, sr = librosa.load(path, sr=sample_rate, mono=True)
 
     if y is None or len(y) == 0:
         raise AudioLoadError(f"Empty audio returned by librosa for: {path}")
@@ -130,7 +126,7 @@ def _load_with_ffmpeg(path: Path, sample_rate: int) -> Tuple[np.ndarray, int]:
             "-ar",
             str(sample_rate),
             "-ac",
-            "1" if AUDIO.mono else "2",
+            "1",
             tmp.name,
         ]
 
