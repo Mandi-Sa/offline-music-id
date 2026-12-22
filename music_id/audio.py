@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import tempfile
 import warnings
 from pathlib import Path
@@ -16,7 +17,7 @@ class AudioLoadError(RuntimeError):
     pass
 
 
-def load_audio(path: Path, sample_rate: int = AUDIO.sample_rate) -> Tuple[np.ndarray, int]:
+def load_audio(path: Path, sample_rate: int | None = None) -> Tuple[np.ndarray, int]:
     """
     Load audio with a resilient multi-backend fallback strategy:
 
@@ -27,6 +28,8 @@ def load_audio(path: Path, sample_rate: int = AUDIO.sample_rate) -> Tuple[np.nda
     This improves compatibility with files that are technically playable by
     media players but not fully supported by Python audio backends.
     """
+    if sample_rate is None:
+        sample_rate = AUDIO.sample_rate
     path = Path(path)
 
     y = None
@@ -58,13 +61,33 @@ def load_audio(path: Path, sample_rate: int = AUDIO.sample_rate) -> Tuple[np.nda
         detail = " | ".join(errors) if errors else "unknown backend error"
         raise AudioLoadError(f"Failed to load audio file: {path}. {detail}. {hint}")
 
-    if y.ndim > 1:
-        y = np.mean(y, axis=1)
-    if sr != sample_rate:
-        y = librosa.resample(np.asarray(y, dtype=np.float32), orig_sr=sr, target_sr=sample_rate)
-        sr = sample_rate
+    return preprocess_audio(y, sr, sample_rate=sample_rate, source_label=str(path))
+
+
+def preprocess_audio(
+    y: np.ndarray,
+    orig_sr: int,
+    sample_rate: int | None = None,
+    *,
+    source_label: str = "<memory>",
+) -> Tuple[np.ndarray, int]:
+    """Normalize raw PCM samples into the mono, preprocessed query/index format."""
+    if sample_rate is None:
+        sample_rate = AUDIO.sample_rate
+    if orig_sr <= 0:
+        raise AudioLoadError(f"Invalid sample rate ({orig_sr}) for: {source_label}")
 
     y = np.asarray(y, dtype=np.float32)
+    if y.size == 0 or len(y) == 0:
+        raise AudioLoadError(f"Empty audio data: {source_label}")
+    if not np.all(np.isfinite(y)):
+        raise AudioLoadError(f"Audio contains non-finite samples: {source_label}")
+    if y.ndim > 1:
+        y = np.mean(y, axis=1).astype(np.float32, copy=False)
+    sr = int(orig_sr)
+    if sr != sample_rate:
+        y = librosa.resample(y, orig_sr=sr, target_sr=sample_rate)
+        sr = sample_rate
     y = remove_dc(y)
 
     if AUDIO.highpass_cutoff_hz > 0:
@@ -75,6 +98,9 @@ def load_audio(path: Path, sample_rate: int = AUDIO.sample_rate) -> Tuple[np.nda
 
     if AUDIO.pre_emphasis > 0:
         y = pre_emphasis(y, coeff=AUDIO.pre_emphasis)
+
+    if not np.all(np.isfinite(y)):
+        raise AudioLoadError(f"Audio contains non-finite samples after preprocessing: {source_label}")
 
     return y, sr
 
@@ -105,14 +131,15 @@ def _load_with_librosa(path: Path, sample_rate: int) -> Tuple[np.ndarray, int]:
     return np.asarray(y, dtype=np.float32), int(sr)
 
 
-def _load_with_ffmpeg(path: Path, sample_rate: int) -> Tuple[np.ndarray, int]:
+def _load_with_ffmpeg(path: Path, sample_rate: int, timeout_s: float = 120.0) -> Tuple[np.ndarray, int]:
     """
     Fallback path using system ffmpeg:
     transcode input audio to a temporary WAV file, then read with SoundFile.
 
     ffmpeg must be available in PATH.
     """
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
+    with tempfile.TemporaryDirectory(prefix="music-id-ffmpeg-") as tmp_dir:
+        output_path = Path(tmp_dir) / "decoded.wav"
         command = [
             "ffmpeg",
             "-y",
@@ -127,22 +154,31 @@ def _load_with_ffmpeg(path: Path, sample_rate: int) -> Tuple[np.ndarray, int]:
             str(sample_rate),
             "-ac",
             "1",
-            tmp.name,
+            str(output_path),
         ]
 
-        result = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-        )
+        run_kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "check": False,
+            "timeout": timeout_s,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        try:
+            result = subprocess.run(command, **run_kwargs)
+        except FileNotFoundError as exc:
+            raise AudioLoadError("ffmpeg executable not found in PATH") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AudioLoadError(f"ffmpeg timed out after {timeout_s:.1f}s for: {path}") from exc
 
         if result.returncode != 0:
             stderr = result.stderr.strip() or "unknown ffmpeg error"
             raise AudioLoadError(stderr)
 
-        data, sr = sf.read(tmp.name, always_2d=False)
+        data, sr = sf.read(str(output_path), always_2d=False)
         if data is None or len(data) == 0:
             raise AudioLoadError(f"Empty audio returned after ffmpeg transcoding for: {path}")
 
@@ -204,3 +240,30 @@ def validate_query_duration(y: np.ndarray, sr: int) -> None:
             f"Query audio is too short ({duration:.2f}s). "
             f"Please provide at least {MATCH.min_query_duration_s:.2f}s."
         )
+
+
+def compute_rms_db(y: np.ndarray, floor_db: float = -120.0) -> float:
+    """Return the RMS level in dBFS, clamped at floor_db for silence or invalid input."""
+    arr = np.asarray(y, dtype=np.float32)
+    if arr.size == 0:
+        return float(floor_db)
+    safe = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    rms = float(np.sqrt(np.mean(np.square(safe, dtype=np.float64))))
+    if rms <= 0.0:
+        return float(floor_db)
+    return float(max(floor_db, 20.0 * np.log10(rms)))
+
+
+def save_wav(path: Path, y: np.ndarray, sample_rate: int) -> Path:
+    """Persist mono or multi-channel float samples to a 16-bit PCM WAV file."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = np.asarray(y, dtype=np.float32)
+    if data.size == 0:
+        raise ValueError("Cannot save empty audio buffer.")
+    if int(sample_rate) <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    sanitized = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
+    clipped = np.clip(sanitized, -1.0, 1.0)
+    sf.write(str(target), clipped, int(sample_rate), subtype="PCM_16")
+    return target
