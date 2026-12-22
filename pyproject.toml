@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "music-id"
+version = "0.1.0"
+description = "Offline music identification tool based on spectral peak fingerprints."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = [
+    "numpy>=1.23",
+    "scipy>=1.10",
+    "librosa>=0.10",
+    "soundfile>=0.12",
+    "tqdm>=4.66",
+    "PyAudioWPatch>=0.2.12.6; sys_platform == \"win32\"",
+]
+
+[project.optional-dependencies]
+gui = [
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "websockets>=13.0",
+    "pywebview>=5.3",
+]
+
+[project.scripts]
+music-id = "music_id.cli:run_cli"
+
+[tool.setuptools.packages.find]
+include = ["music_id*"]
+
+[tool.setuptools.package-data]
+music_id = ["assets/*.ico"]
