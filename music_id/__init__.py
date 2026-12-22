@@ -5,6 +5,8 @@ __all__ = [
     "fingerprint",
     "index_db",
     "matcher",
+    "playback",
     "service",
+    "task_lifecycle",
     "utils",
 ]
