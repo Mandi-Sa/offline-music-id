@@ -11,6 +11,8 @@ env/
 build/
 dist/
 *.egg-info/
+frontend/node_modules/
+*.tsbuildinfo
 
 # Local index / generated data
 .fingerprint_index/

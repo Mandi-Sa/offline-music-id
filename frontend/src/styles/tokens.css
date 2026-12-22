@@ -1,0 +1,234 @@
+@import "tailwindcss";
+@import "@fontsource-variable/inter";
+
+:root {
+  --font-sans: "Inter Variable", "Inter", "SF Pro Text", "PingFang SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", "Consolas", ui-monospace, monospace;
+
+  /* macOS Sonoma Light Palette */
+  --canvas: #f3f4f7;
+  --sidebar: #e9ecf1;
+  --sidebar-hover: rgba(15, 23, 42, 0.055);
+  --sidebar-selected: rgba(15, 23, 42, 0.085);
+  --toolbar: rgba(243, 244, 247, 0.92);
+  --dock: rgba(255, 255, 255, 0.96);
+  --surface: #ffffff;
+  --surface-alt: #f7f8fb;
+  --surface-hover: #eef0f5;
+  --control: #ebeef4;
+  --control-hover: #dfe3ec;
+  --segment-track: #e3e6ee;
+  --segment-thumb: #ffffff;
+
+  --border: rgba(15, 23, 42, 0.085);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --separator: rgba(15, 23, 42, 0.08);
+
+  --text: #111318;
+  --text-sec: #474e5c;
+  --text-muted: #6c7382;
+
+  --success: #16803c;
+  --success-soft: rgba(22, 163, 74, 0.13);
+  --warning: #b45309;
+  --warning-soft: rgba(245, 158, 11, 0.15);
+  --danger: #d91c2b;
+  --danger-soft: rgba(239, 68, 68, 0.12);
+
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+  --shadow-thumb: 0 1px 3px rgba(15, 23, 42, 0.14), 0 0.5px 1px rgba(15, 23, 42, 0.08);
+  --shadow-popover: 0 12px 32px -4px rgba(15, 23, 42, 0.16), 0 4px 12px -2px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(15, 23, 42, 0.08);
+
+  /* Default Apple Music Rose Red */
+  --primary: #fa2d48;
+  --primary-hover: #e4223c;
+  --primary-pressed: #cb1a32;
+  --primary-soft: rgba(250, 45, 72, 0.12);
+  --primary-ring: rgba(250, 45, 72, 0.28);
+}
+
+:root.dark {
+  /* macOS Sonoma Dark Obsidian Palette */
+  --canvas: #121215;
+  --sidebar: #1a1a1f;
+  --sidebar-hover: rgba(255, 255, 255, 0.06);
+  --sidebar-selected: rgba(255, 255, 255, 0.11);
+  --toolbar: rgba(18, 18, 21, 0.92);
+  --dock: rgba(24, 24, 29, 0.96);
+  --surface: #1e1e23;
+  --surface-alt: #17171c;
+  --surface-hover: #26262d;
+  --control: #2a2a32;
+  --control-hover: #353540;
+  --segment-track: #23232a;
+  --segment-thumb: #383842;
+
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.17);
+  --separator: rgba(255, 255, 255, 0.08);
+
+  --text: #f4f5f8;
+  --text-sec: #b5b8c4;
+  --text-muted: #828696;
+
+  --success: #30d158;
+  --success-soft: rgba(48, 209, 88, 0.16);
+  --warning: #ff9f0a;
+  --warning-soft: rgba(255, 159, 10, 0.16);
+  --danger: #ff453a;
+  --danger-soft: rgba(255, 69, 58, 0.16);
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.45);
+  --shadow-popover: 0 18px 40px -6px rgba(0, 0, 0, 0.58), 0 6px 16px -4px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.12);
+
+  --primary: #ff375f;
+  --primary-hover: #ff4f73;
+  --primary-pressed: #e5284f;
+  --primary-soft: rgba(255, 55, 95, 0.18);
+  --primary-ring: rgba(255, 55, 95, 0.34);
+}
+
+:root[data-accent="blue"] {
+  --primary: #007aff;
+  --primary-hover: #0066d6;
+  --primary-pressed: #0055b3;
+  --primary-soft: rgba(0, 122, 255, 0.12);
+  --primary-ring: rgba(0, 122, 255, 0.28);
+}
+:root.dark[data-accent="blue"] {
+  --primary: #0a84ff;
+  --primary-hover: #2d96ff;
+  --primary-pressed: #0070e0;
+  --primary-soft: rgba(10, 132, 255, 0.18);
+  --primary-ring: rgba(10, 132, 255, 0.34);
+}
+
+:root[data-accent="indigo"] {
+  --primary: #5856d6;
+  --primary-hover: #4947c4;
+  --primary-pressed: #3b39ad;
+  --primary-soft: rgba(88, 86, 214, 0.12);
+  --primary-ring: rgba(88, 86, 214, 0.28);
+}
+:root.dark[data-accent="indigo"] {
+  --primary: #6c6aff;
+  --primary-hover: #8280ff;
+  --primary-pressed: #5755e8;
+  --primary-soft: rgba(108, 106, 255, 0.18);
+  --primary-ring: rgba(108, 106, 255, 0.34);
+}
+
+:root[data-accent="green"] {
+  --primary: #22a849;
+  --primary-hover: #1b933e;
+  --primary-pressed: #167c34;
+  --primary-soft: rgba(34, 168, 73, 0.13);
+  --primary-ring: rgba(34, 168, 73, 0.28);
+}
+:root.dark[data-accent="green"] {
+  --primary: #30d158;
+  --primary-hover: #48dc6d;
+  --primary-pressed: #24b84a;
+  --primary-soft: rgba(48, 209, 88, 0.18);
+  --primary-ring: rgba(48, 209, 88, 0.34);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+/* Suppress browser default black/white focus outlines for native desktop feel;
+   only reveal a subtle theme-colored ring during explicit Tab keyboard navigation. */
+button:focus,
+button:focus-visible,
+a:focus,
+a:focus-visible,
+[role="button"]:focus,
+[role="button"]:focus-visible,
+[role="combobox"]:focus,
+[role="combobox"]:focus-visible,
+[tabindex]:focus,
+[tabindex]:focus-visible {
+  outline: none;
+}
+
+html.kbd-nav button:focus-visible,
+html.kbd-nav a:focus-visible,
+html.kbd-nav [role="button"]:focus-visible,
+html.kbd-nav [role="combobox"]:focus-visible,
+html.kbd-nav [tabindex]:focus-visible {
+  outline: 2px solid var(--primary-ring);
+  outline-offset: 2px;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--canvas);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+.mac-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+
+.mac-card-alt {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.mac-popover {
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+
+/* Native pywebview frameless drag region */
+.pywebview-drag-region {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Subtle macOS overlay scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 134, 148, 0.28);
+  border-radius: 999px;
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 134, 148, 0.48);
+  border: 1.5px solid transparent;
+  background-clip: padding-box;
+}
