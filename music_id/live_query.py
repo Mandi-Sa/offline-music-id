@@ -260,12 +260,17 @@ def _emit(progress_callback: Optional[Callable[[LiveProgress], None]], progress:
         progress_callback(progress)
 
 
-def _session_spectrum(session, num_bands: int = 40) -> Tuple[float, ...]:
+def _session_spectrum(session, num_bands: int = 40, *, auto_gain: bool = False) -> Tuple[float, ...]:
     if not hasattr(session, "recent_samples"):
         return ()
     try:
         samples = session.recent_samples(2048)
-        return compute_spectrum_bands(samples, int(session.sample_rate), num_bands=num_bands)
+        return compute_spectrum_bands(
+            samples,
+            int(session.sample_rate),
+            num_bands=num_bands,
+            auto_gain=auto_gain,
+        )
     except Exception:
         return ()
 
@@ -449,7 +454,7 @@ def live_query_library(
                         target_s=target_s,
                         level_db=level_db,
                         probe_count=0,
-                        spectrum_bands=_session_spectrum(session),
+                        spectrum_bands=_session_spectrum(session, auto_gain=(source == "loopback")),
                     ),
                 )
                 if _sleep_or_stop(stop_event, poll_interval_s):
@@ -494,7 +499,7 @@ def live_query_library(
                             level_db=level_db,
                             probe_count=probe_count + 1,
                             leading_candidate=_leading_candidate(last_result),
-                            spectrum_bands=_session_spectrum(session),
+                            spectrum_bands=_session_spectrum(session, auto_gain=(source == "loopback")),
                         ),
                     )
                     probe_count += 1
@@ -561,7 +566,7 @@ def live_query_library(
                     level_db=level_db,
                     probe_count=probe_count,
                     leading_candidate=_leading_candidate(last_result),
-                    spectrum_bands=_session_spectrum(session),
+                    spectrum_bands=_session_spectrum(session, auto_gain=(source == "loopback")),
                 ),
             )
             if _sleep_or_stop(stop_event, poll_interval_s):
@@ -598,7 +603,7 @@ def live_query_library(
             )
 
         if source == "loopback":
-            overall_rms_db = compute_rms_db(captured, floor_db=-100.0)
+            overall_rms_db = compute_rms_db(captured, floor_db=-120.0)
             active_s = session.active_audio_seconds(
                 LIVE.silence_threshold_db,
                 start_time_s=active_start_sample / float(capture_sr),

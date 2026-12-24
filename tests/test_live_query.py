@@ -400,6 +400,25 @@ class LiveQueryTests(unittest.TestCase):
         self.assertEqual(outcome.status, "high_match")
         self.assertEqual(outcome.source, "mic")
 
+    def test_low_volume_loopback_is_detected_and_matched(self):
+        silence = np.zeros(SR * 1, dtype=np.float32)
+        low_vol_excerpt = self.track_1_data[int(4.0 * SR) : int(18.0 * SR)] * 0.004
+        clock = FakeClock()
+        backend = FakeCaptureBackend(np.concatenate([silence, low_vol_excerpt]), clock, step_s=0.5)
+
+        outcome = live_query_library(
+            self.library_dir,
+            source="loopback",
+            auto_build=False,
+            backend=backend,
+            poll_interval_s=0.0,
+            clock=clock,
+        )
+
+        self.assertEqual(outcome.status, "high_match")
+        self.assertEqual(Path(outcome.result.best.path).resolve(), self.track_1.resolve())
+        self.assertGreaterEqual(outcome.recorded_duration_s, 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -91,7 +91,7 @@ class LiveCaptureConfig:
     max_listen_s: float = 15.0
     extend_listen_s: float = 10.0
     wait_for_audio_timeout_s: float = 10.0
-    silence_threshold_db: float = -50.0
+    silence_threshold_db: float = -85.0
     early_stop_score_multiplier: float = 2.5
     early_stop_min_votes: int = 25
     fallback_window_s: float = 8.0
