@@ -305,5 +305,57 @@ class MatcherEvidenceTests(unittest.TestCase):
                 index.close()
 
 
+    def test_scattered_unaligned_hashes_cannot_outscore_concentrated_match(self):
+        query = [fp(index // 20 + 1, index % 20 + 1, 5, index * 4) for index in range(200)]
+        hits = []
+        # True song: 30 hashes aligned at offset +100, plus 10 scattered hashes.
+        for item in query[:30]:
+            hits.append((item.hash_value, 1, item.anchor_time + 100))
+        for i, item in enumerate(query[30:40]):
+            hits.append((item.hash_value, 1, item.anchor_time + 300 + i * 50))
+        # Long decoy: 160 hashes spread evenly across 16 distant offset bins (10 each).
+        for i, item in enumerate(query[:160]):
+            offset = 100 + (i // 10) * 100
+            hits.append((item.hash_value, 2, item.anchor_time + offset))
+
+        index = FakeIndex(hits, {1: "true_song.wav", 2: "long_decoy.wav"})
+        result = match_query(query, index, sample_rate=11025, hop_length=256)
+
+        self.assertIsNotNone(result.best)
+        self.assertEqual(result.best.path, "true_song.wav")
+        self.assertEqual(result.best.confidence, "high")
+        self.assertTrue(result.best.confident)
+
+        decoy = next(c for c in result.top_candidates if c.path == "long_decoy.wav")
+        self.assertEqual(decoy.confidence, "low")
+        self.assertFalse(decoy.confident)
+        self.assertGreater(result.best.score, decoy.score * 4)
+
+    def test_adding_unaligned_noise_hits_lowers_candidate_score(self):
+        query = [fp(index // 20 + 1, index % 20 + 1, 5, index * 4) for index in range(120)]
+        aligned_hits = [(item.hash_value, 1, item.anchor_time + 100) for item in query[:25]]
+        noise_hits = [
+            (item.hash_value, 1, item.anchor_time + 300 + i * 50)
+            for i, item in enumerate(query[25:100])
+        ]
+
+        clean_result = match_query(
+            query,
+            FakeIndex(aligned_hits, {1: "song.wav"}),
+            sample_rate=11025,
+            hop_length=256,
+        )
+        noisy_result = match_query(
+            query,
+            FakeIndex(aligned_hits + noise_hits, {1: "song.wav"}),
+            sample_rate=11025,
+            hop_length=256,
+        )
+
+        clean_cand = clean_result.top_candidates[0]
+        noisy_cand = noisy_result.top_candidates[0]
+        self.assertLess(noisy_cand.score, clean_cand.score)
+
+
 if __name__ == "__main__":
     unittest.main()

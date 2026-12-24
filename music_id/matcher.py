@@ -73,12 +73,32 @@ def _compute_candidate_score(
     coverage_ratio: float,
     offset_concentration: float,
 ) -> float:
-    return (
-        MATCH.score_offset_weight * float(best_offset_votes)
-        + MATCH.score_hash_weight * float(matched_hashes)
-        + MATCH.score_coverage_weight * float(coverage_ratio * 100.0)
-        + MATCH.score_concentration_weight * float(offset_concentration * 100.0)
+    concentration = max(0.0, min(1.0, float(offset_concentration)))
+    aligned_votes = float(best_offset_votes)
+    # Weight hash support and coverage by time-offset concentration so long or
+    # dense unrelated tracks cannot inflate their score via scattered random
+    # hash collisions (reduces to the original terms when concentration == 1.0).
+    aligned_hash_support = float(matched_hashes) * concentration * concentration
+    aligned_coverage = float(coverage_ratio) * concentration
+
+    # Smoothly discount vote volume when concentration is below the confidence
+    # gate so low-confidence background hits stay well below aligned matches.
+    min_conc = float(MATCH.min_confident_offset_ratio)
+    alignment_factor = (
+        concentration / min_conc
+        if min_conc > 0.0 and concentration < min_conc
+        else 1.0
     )
+
+    vote_score = (
+        MATCH.score_offset_weight * aligned_votes
+        + MATCH.score_hash_weight * aligned_hash_support
+    ) * alignment_factor
+    ratio_score = (
+        MATCH.score_coverage_weight * float(aligned_coverage * 100.0)
+        + MATCH.score_concentration_weight * float(concentration * 100.0)
+    )
+    return vote_score + ratio_score
 
 
 def _resolve_probe_aliases(
