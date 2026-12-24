@@ -54,6 +54,19 @@ class BackendEnhancementTests(unittest.TestCase):
         peak_idx = bands_tone.index(max(bands_tone))
         self.assertTrue(12 <= peak_idx <= 32, f"unexpected peak band index {peak_idx}")
 
+    def test_compute_spectrum_bands_auto_gain_lifts_low_volume_loopback(self):
+        sr = 11025
+        t = np.arange(2048, dtype=np.float32) / sr
+        quiet_tone = 0.0006 * np.sin(2.0 * np.pi * 1000.0 * t)
+        bands_lifted = compute_spectrum_bands(quiet_tone, sr, num_bands=40, auto_gain=True)
+        self.assertEqual(len(bands_lifted), 40)
+        self.assertGreater(max(bands_lifted), 0.3)
+
+        silence = np.zeros(2048, dtype=np.float32)
+        self.assertTrue(all(v == 0.0 for v in compute_spectrum_bands(silence, sr, num_bands=40, auto_gain=True)))
+        tiny_noise = 1e-7 * np.sin(2.0 * np.pi * 1000.0 * t)
+        self.assertTrue(all(v == 0.0 for v in compute_spectrum_bands(tiny_noise, sr, num_bands=40, auto_gain=True)))
+
     def test_live_progress_spectrum_default_is_backward_compatible(self):
         prog = LiveProgress("listening", "ok", 1.0, 10.0, -20.0, 1)
         self.assertEqual(prog.spectrum_bands, ())

@@ -558,6 +558,7 @@ def compute_spectrum_bands(
     min_freq_hz: float = 60.0,
     max_freq_hz: float = 8000.0,
     floor_db: float = -62.0,
+    auto_gain: bool = False,
 ) -> Tuple[float, ...]:
     """Compute log-spaced normalized FFT energy bands in [0.0, 1.0] for visualization."""
     bands = max(1, int(num_bands))
@@ -574,8 +575,14 @@ def compute_spectrum_bands(
         arr = arr[-2048:]
     if not np.all(np.isfinite(arr)):
         arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-    if float(np.max(np.abs(arr))) < 1e-6:
+    peak = float(np.max(np.abs(arr)))
+    if peak < (1e-5 if auto_gain else 1e-6):
         return (0.0,) * bands
+    gain_db = 0.0
+    if auto_gain:
+        peak_db = 20.0 * float(np.log10(peak))
+        if peak_db < -14.0:
+            gain_db = min(50.0, 0.82 * (-14.0 - peak_db))
 
     fft_size = max(512, int(arr.size))
     if arr.size < fft_size:
@@ -609,7 +616,7 @@ def compute_spectrum_bands(
         db = 20.0 * float(np.log10(max(energy, 1e-10)))
         # Mild high-frequency tilt so treble stays lively without clipping bass.
         tilt_db = (i / max(1, bands - 1)) * 7.5
-        norm = (db + tilt_db - floor_db) / denom
+        norm = (db + gain_db + tilt_db - floor_db) / denom
         norm = max(0.0, min(1.0, norm))
         values.append(round(norm, 4))
     return tuple(values)
