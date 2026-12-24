@@ -273,20 +273,29 @@ function CandidateRow({
   index: number
 }) {
   const { playTrack } = useApp()
-  const pct = Math.max(6, Math.min(100, (candidate.score / Math.max(topScore, 1)) * 100))
-  const barCol =
-    candidate.confidence === 'high'
-      ? 'var(--success)'
-      : candidate.confidence === 'medium'
-        ? 'var(--warning)'
-        : 'var(--primary)'
+  const isHigh = candidate.confidence === 'high'
+  const isMedium = candidate.confidence === 'medium'
+  const isLow = !isHigh && !isMedium
+  const pct = Math.max(4, Math.min(100, (candidate.score / Math.max(topScore, 1)) * 100))
+  const barCol = isHigh
+    ? 'var(--success)'
+    : isMedium
+      ? 'var(--warning)'
+      : 'color-mix(in srgb, var(--text-muted) 55%, transparent)'
+  const badgeStyle = isHigh
+    ? { background: 'var(--success-soft)', color: 'var(--success)' }
+    : isMedium
+      ? { background: 'var(--warning-soft)', color: 'var(--warning)' }
+      : { background: 'var(--control)', color: 'var(--text-muted)' }
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.2, delay: 0.04 * index }}
-      className="mac-card flex items-center gap-3 rounded-[11px] px-3.5 py-2.5 transition-colors hover:bg-[var(--surface-hover)]"
+      className={`mac-card flex items-center gap-3 rounded-[11px] px-3.5 py-2.5 transition-all hover:bg-[var(--surface-hover)] ${
+        isLow ? 'opacity-85 hover:opacity-100' : ''
+      }`}
     >
       <span className="tabular-nums flex h-6 w-7 shrink-0 items-center justify-center rounded-[6px] bg-[var(--control)] text-[11.5px] font-semibold text-[var(--text-sec)]">
         #{rank}
@@ -306,9 +315,26 @@ function CandidateRow({
       <div className="hidden h-[5px] w-[76px] shrink-0 overflow-hidden rounded-full bg-[var(--control-hover)] sm:block">
         <div className="h-full rounded-full" style={{ width: `${pct}%`, background: barCol }} />
       </div>
-      <span className="tabular-nums w-[76px] shrink-0 text-right text-[12px] font-medium text-[var(--text-sec)]">
-        {candidate.score.toFixed(2)} · {candidate.confidence}
-      </span>
+      <div className="shrink-0 text-right">
+        <div className="flex items-center justify-end gap-1.5">
+          <span
+            className={`tabular-nums text-[12.5px] font-semibold ${
+              isLow ? 'text-[var(--text-sec)]' : 'text-[var(--text)]'
+            }`}
+          >
+            {candidate.score.toFixed(2)}
+          </span>
+          <span
+            className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
+            style={badgeStyle}
+          >
+            {candidate.confidence.toUpperCase()}
+          </span>
+        </div>
+        <div className="mt-0.5 tabular-nums text-[10.5px] text-[var(--text-muted)]">
+          {candidate.best_offset_votes} 票 · {(candidate.offset_concentration * 100).toFixed(1)}% 集中
+        </div>
+      </div>
       <button
         type="button"
         title="试听"
@@ -412,6 +438,7 @@ export function FileMatchResults({
   }
 
   const others = (result.top_candidates || []).slice(1)
+  const maxScore = Math.max(1, top.score, ...others.map((c) => c.score))
   const isHigh = top.confidence === 'high'
   return (
     <div className="flex flex-col gap-2.5">
@@ -425,7 +452,7 @@ export function FileMatchResults({
         <>
           <div className="pt-1 text-[12.5px] font-semibold text-[var(--text-sec)]">其他候选结果</div>
           {others.map((c, idx) => (
-            <CandidateRow key={`${c.path}-${idx}`} rank={idx + 2} candidate={c} topScore={top.score} index={idx} />
+            <CandidateRow key={`${c.path}-${idx}`} rank={idx + 2} candidate={c} topScore={maxScore} index={idx} />
           ))}
         </>
       )}
@@ -508,6 +535,7 @@ export function LiveMatchResults({
     let badge = isHigh ? `高置信度 · ${outcome.match_source_label}` : '疑似匹配（中等置信度）'
     if (outcome.corroborated) badge += isHigh ? ' · 交叉确认' : ' · 连续两段交叉确认'
     const others = (outcome.result.top_candidates || []).slice(1)
+    const maxScore = Math.max(1, top.score, ...others.map((c) => c.score))
 
     return (
       <div className="flex flex-col gap-2.5">
@@ -525,7 +553,7 @@ export function LiveMatchResults({
           <>
             <div className="pt-1 text-[12.5px] font-semibold text-[var(--text-sec)]">其他候选结果</div>
             {others.map((c, idx) => (
-              <CandidateRow key={`${c.path}-${idx}`} rank={idx + 2} candidate={c} topScore={top.score} index={idx} />
+              <CandidateRow key={`${c.path}-${idx}`} rank={idx + 2} candidate={c} topScore={maxScore} index={idx} />
             ))}
           </>
         )}
