@@ -240,6 +240,36 @@ class DesktopServerApiTests(unittest.TestCase):
         self.manager.shutdown()
         self.assertFalse(preview_path.exists())
 
+    def test_live_preview_wav_normalizes_quiet_loopback_audio(self):
+        import soundfile as sf
+
+        quiet_audio = np.sin(np.linspace(0, 20, 4410)).astype(np.float32) * 0.002
+        outcome = LiveMatchOutcome(
+            status="no_match",
+            result=None,
+            match_source="none",
+            reason="quiet",
+            recorded_duration_s=0.1,
+            probe_count=0,
+            raw_audio=quiet_audio,
+            sample_rate=44100,
+            device_name="Speakers [Loopback]",
+            source="loopback",
+        )
+        self.manager.live_outcome_obj = outcome
+
+        stream = self.client.get("/api/media/live-preview")
+        self.assertEqual(stream.status_code, 200)
+        preview_path = self.manager._live_preview_wav
+        self.assertIsNotNone(preview_path)
+        self.assertTrue(preview_path.is_file())
+
+        data, _sr = sf.read(str(preview_path))
+        self.assertGreater(float(np.max(np.abs(data))), 0.5)
+
+        self.manager.shutdown()
+        self.assertFalse(preview_path.exists())
+
     def test_websocket_delivers_initial_state_and_log_broadcasts(self):
         with self.client.websocket_connect("/api/ws") as ws:
             first = ws.receive_json()

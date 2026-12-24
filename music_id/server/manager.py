@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import WebSocket
+import numpy as np
 
 from music_id.audio import save_wav
 from music_id.capture import CaptureError, list_capture_devices
@@ -176,8 +177,8 @@ SETTING_META: dict[str, dict[str, Any]] = {
     },
     "silence_threshold_db": {
         "label": "静音门限 (dBFS)",
-        "hint": "高于此 RMS 电平才判定为有效发声",
-        "min": -80.0,
+        "hint": "高于此 RMS 电平才判定为有效发声（系统内录支持低音量，默认 -85 dBFS）",
+        "min": -95.0,
         "max": -20.0,
         "step": 1.0,
         "type": "float",
@@ -210,7 +211,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "max_listen_s": 15.0,
             "extend_listen_s": 10.0,
             "wait_for_audio_timeout_s": 10.0,
-            "silence_threshold_db": -50.0,
+            "silence_threshold_db": -85.0,
         },
     },
     "noisy": {
@@ -226,7 +227,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "min_listen_s": 5.0,
             "max_listen_s": 22.0,
             "extend_listen_s": 12.0,
-            "silence_threshold_db": -58.0,
+            "silence_threshold_db": -85.0,
         },
     },
     "fast_loopback": {
@@ -240,7 +241,7 @@ PRESETS: dict[str, dict[str, Any]] = {
             "min_listen_s": 3.0,
             "probe_interval_s": 1.0,
             "max_listen_s": 12.0,
-            "silence_threshold_db": -52.0,
+            "silence_threshold_db": -85.0,
         },
     },
 }
@@ -1157,8 +1158,18 @@ class AppStateManager:
             fd, raw_path = tempfile.mkstemp(prefix="music-id-live-", suffix=".wav")
             os.close(fd)
             preview = Path(raw_path)
+            preview_audio = np.nan_to_num(
+                np.asarray(outcome.raw_audio, dtype=np.float32),
+                nan=0.0,
+                posinf=1.0,
+                neginf=-1.0,
+            )
+            if preview_audio.size > 0:
+                peak = float(np.max(np.abs(preview_audio)))
+                if 1e-5 < peak < 0.25:
+                    preview_audio = preview_audio * min(400.0, 0.8 / peak)
             try:
-                save_wav(preview, outcome.raw_audio, outcome.sample_rate)
+                save_wav(preview, preview_audio, outcome.sample_rate)
             except Exception:
                 preview.unlink(missing_ok=True)
                 raise
