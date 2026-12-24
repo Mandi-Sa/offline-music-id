@@ -107,7 +107,7 @@ export function RecognizePage() {
       {mode === 'live' && live && (
         <div className="flex min-h-0 flex-1 gap-4 overflow-hidden">
           {/* Left fixed 336px Acoustic Radar & Device Stage */}
-          <section className="mac-card flex w-[336px] shrink-0 flex-col rounded-[16px] p-4">
+          <section className="mac-card flex w-[336px] shrink-0 flex-col overflow-hidden rounded-[16px] p-4">
             <div className="flex justify-center">
               <MacSegmented
                 value={live.source}
@@ -154,7 +154,7 @@ export function RecognizePage() {
               </div>
             ) : null}
 
-            <div className="flex flex-1 items-center justify-center py-2">
+            <div className="flex w-full min-w-0 flex-1 items-center justify-center py-2">
               <AcousticRadar
                 live={live}
                 running={runningLive}

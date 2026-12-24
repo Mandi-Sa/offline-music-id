@@ -74,9 +74,13 @@ export function AcousticRadar({ live, running, canStart, onOrbClick }: AcousticR
           const nxt = Math.min(bands.length - 1, idx + 1)
           const frac = pos - idx
           tgt = Math.max(0, Math.min(1, bands[idx] * (1 - frac) + bands[nxt] * frac))
-        } else if (isRun && (cur.stage === 'listening' || cur.stage === 'matching') && cur.level_db > -62) {
-          const norm = Math.max(0, Math.min(1, (cur.level_db + 60) / 52))
-          tgt = norm * (0.4 + 0.6 * Math.abs(Math.sin(phaseRef.current * 1.9 + i * 0.42))) * 0.85
+        } else if (isRun && (cur.stage === 'listening' || cur.stage === 'matching')) {
+          const fallbackFloor = cur.source === 'loopback' ? -92 : -62
+          const fallbackSpan = cur.source === 'loopback' ? 76 : 52
+          if (cur.level_db > fallbackFloor) {
+            const norm = Math.max(0, Math.min(1, (cur.level_db - fallbackFloor) / fallbackSpan))
+            tgt = norm * (0.4 + 0.6 * Math.abs(Math.sin(phaseRef.current * 1.9 + i * 0.42))) * 0.85
+          }
         }
         const coeff = tgt > bars[i] ? 0.42 : 0.14
         bars[i] = bars[i] + (tgt - bars[i]) * coeff
@@ -190,7 +194,11 @@ export function AcousticRadar({ live, running, canStart, onOrbClick }: AcousticR
 
   const order = STAGES.map((s) => s.key)
   const curIdx = order.indexOf(live.stage)
-  const activeLvl = running && live.level_db > -50
+  const isLoopback = live.source === 'loopback'
+  const silentCutoff = isLoopback ? -94.5 : -59.5
+  const activeLvl = running && live.level_db > (isLoopback ? -88 : -50)
+  const statusText =
+    live.message || (canStart ? '点击中心按钮开始实时识曲' : '请先在「曲库管理」构建索引')
   const enabled = canStart || running
   const orbBg =
     !enabled && !running
@@ -202,7 +210,7 @@ export function AcousticRadar({ live, running, canStart, onOrbClick }: AcousticR
           : 'var(--primary)'
 
   return (
-    <div className="flex flex-col items-center gap-3">
+    <div className="flex w-full min-w-0 flex-col items-center gap-3">
       {/* Canvas + interactive tactile orb */}
       <div className="relative flex h-[200px] w-[280px] items-center justify-center">
         <canvas ref={canvasRef} className="pointer-events-none h-[200px] w-[280px]" />
@@ -271,7 +279,7 @@ export function AcousticRadar({ live, running, canStart, onOrbClick }: AcousticR
       </div>
 
       {/* dB readout + status line */}
-      <div className="flex max-w-full items-center justify-center gap-2 px-1">
+      <div className="flex w-full min-w-0 items-center justify-center gap-2 px-1">
         <span
           className="tabular-nums shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium"
           style={{
@@ -280,21 +288,27 @@ export function AcousticRadar({ live, running, canStart, onOrbClick }: AcousticR
             borderColor: 'var(--border)',
           }}
         >
-          {live.level_db <= -59.5 ? '静音' : `${Math.round(live.level_db)} dB`}
+          {live.level_db <= silentCutoff ? '静音' : `${Math.round(live.level_db)} dB`}
         </span>
-        <span className="truncate text-[12.5px] font-medium text-[var(--text-sec)]">
-          {live.message || (canStart ? '点击中心按钮开始实时识曲' : '请先在「曲库管理」构建索引')}
+        <span
+          title={statusText}
+          className="min-w-0 truncate text-[12.5px] font-medium text-[var(--text-sec)]"
+        >
+          {statusText}
         </span>
       </div>
 
       {/* Live leading candidate pill */}
       {running && live.leading_title && (
-        <div className="mac-card inline-flex max-w-full items-center gap-2 rounded-full px-3 py-1 text-[12px]">
+        <div className="mac-card inline-flex max-w-full min-w-0 items-center gap-2 rounded-full px-3 py-1 text-[12px]">
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{ background: live.leading_confident ? 'var(--success)' : 'var(--primary)' }}
           />
-          <span className="truncate font-medium text-[var(--text)]">
+          <span
+            title={live.leading_title}
+            className="min-w-0 truncate font-medium text-[var(--text)]"
+          >
             {live.leading_confident ? '疑似锁定：' : '当前领先：'}
             {live.leading_title}
           </span>
